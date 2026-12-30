@@ -1,13 +1,12 @@
 # Resize
 
-![Resize examples](resize_examples.webp)
-
 Resize geometry by rewriting a captured dimension. Select two edges, two
 faces or two groups, capture the distance between them, then type a new
 target value: the geometry stretches or moves to match it, in one undo
 step.
 
-<img width="2048" height="1152" alt="resize" src="https://github.com/user-attachments/assets/9c96eaf1-a0e8-4b76-8575-958f3d04c335" />
+<img width="1344" height="756" alt="resize" src="https://github.com/user-attachments/assets/9658f713-91a8-4a43-9bdd-21268f4c862e" />
+
 
 
 ## Install
@@ -19,13 +18,13 @@ per-user folder.
 
 The Mode list opens in this order:
 
-1. **Edge stretch** - select two edges. Rewriting the target moves the
-   driven edge vertices along the axis; the faces sharing those vertices
-   stretch with it.
-2. **Face stretch** - select two faces. Rewriting the target moves the
-   driven face vertices along the axis; the side faces stretch with it.
-3. **Group distance** - select two groups. Rewriting the target moves the
-   driven group without deforming it.
+1. **Selected lines** - select a first set of edges and click Capture 1st selected lines, then select a second set of edges and click Capture 2nd selected lines. Rewriting the target moves the driven set's vertices along the axis; the faces sharing those vertices stretch with it.
+
+2. **Edge stretch** - select two edges. Rewriting the target moves the driven edge vertices along the axis; the faces sharing those vertices stretch with it.
+
+3. **Face stretch** - select two faces. Rewriting the target moves the driven face vertices along the axis; the side faces stretch with it.
+
+4. **Group distance** - select two groups. Rewriting the target moves the driven group without deforming it.
 
 Edges and faces may belong to a group or to loose geometry. Two edges or
 faces that share a vertex are refused at capture time, because stretching
@@ -42,7 +41,9 @@ fields used only to capture a new dimension:
   separation between the two centres, never the diagonal between them, so
   rewriting the target cannot drift sideways between axes. The measured
   value is the separation projected on that one axis, and the move is
-  strictly along it, with no lateral component.
+  strictly along it, with no lateral component. Choosing Selected line
+  in the Axis field lets you define a custom 3D measurement and movement
+  direction directly from the viewport.
 - **Anchor** - First selection, Centre or Second selection, in that
   order. Selection order is preserved: the measured value is the signed
   distance from the first selected centre to the second, so selecting the
