@@ -7,9 +7,10 @@ folder:
 
 Then restart IngeTrazo and choose Extensions > Resize...
 
-Select two edges, two faces or two groups and capture a
-dimension between them, in that mode order: Edge stretch,
-Face stretch, Group distance. In group mode an
+Select two sets of selected lines (edges), two edges, two
+faces or two groups and capture a dimension between them, in
+that mode order: Selected lines, Edge stretch, Face stretch,
+Group distance. In group mode an
 axis (Auto, X, Y or Z) and an anchor (First selection, Centre
 or Second selection) define the signed distance from the first
 selected centre to the second; editing the target keeps the
@@ -102,8 +103,8 @@ PLUGIN_ID = "resize"
 DATA_KEY = "resize"
 LEGACY_DATA_KEY = "driving_dimensions"
 
-AXES = ("Auto", "X", "Y", "Z")
-MODES = ("Edge stretch", "Face stretch", "Group distance")
+AXES = ("Auto", "X", "Y", "Z", "Selected line")
+MODES = ("Selected lines", "Edge stretch", "Face stretch", "Group distance")
 ANCHORS = ("First selection", "Centre", "Second selection")
 _EPS = 1e-9
 
@@ -461,44 +462,72 @@ def _clean_dimension(raw):
     second = raw.get("second") or raw.get("driven") or {}
     if not isinstance(first, dict) or not isinstance(second, dict):
         return None
-    kind = raw.get("kind") if raw.get("kind") in ("group", "face", "edge") else "group"
+    kind = (raw.get("kind")
+            if raw.get("kind") in ("group", "face", "edge", "edge_group")
+            else "group")
+
+    def _clean_vec3(value, default=(0.0, 0.0, 0.0)):
+        try:
+            return [float(value[0]), float(value[1]), float(value[2])]
+        except Exception:
+            return list(default)
+
+    def _clean_edge_entry(side):
+        cleaned = {
+            "uid": str(side["uid"]) if side.get("uid") else None,
+            "name": str(side.get("name") or "Group"),
+            "loose": bool(side.get("loose")),
+            "label": str(side.get("label") or ""),
+        }
+        try:
+            cleaned["edge_index"] = int(side.get("edge_index"))
+        except (TypeError, ValueError):
+            cleaned["edge_index"] = -1
+        for key in ("centre", "direction", "axis_vector"):
+            cleaned[key] = _clean_vec3(side.get(key))
+        endpoints = []
+        for value in side.get("endpoints") or ():
+            try:
+                endpoints.append([float(value[0]),
+                                  float(value[1]),
+                                  float(value[2])])
+            except Exception:
+                pass
+        cleaned["endpoints"] = endpoints[:2]
+        return cleaned
+
     def _side(side):
         cleaned = {
             "uid": str(side["uid"]) if side.get("uid") else None,
             "name": str(side.get("name") or "Group"),
         }
-        if kind in ("face", "edge"):
+        if kind == "edge":
+            return _clean_edge_entry(side)
+        if kind == "edge_group":
             cleaned["loose"] = bool(side.get("loose"))
             cleaned["label"] = str(side.get("label") or "")
-            index_key = "face_index" if kind == "face" else "edge_index"
+            for key in ("centre", "direction", "axis_vector"):
+                cleaned[key] = _clean_vec3(side.get(key))
+            raw_edges = side.get("edges") or ()
+            edges = [_clean_edge_entry(e)
+                     for e in raw_edges if isinstance(e, dict)]
+            cleaned["edges"] = edges
+            cleaned["count"] = len(edges)
+            return cleaned
+        if kind == "face":
+            cleaned["loose"] = bool(side.get("loose"))
+            cleaned["label"] = str(side.get("label") or "")
             try:
-                cleaned[index_key] = int(side.get(index_key))
+                cleaned["face_index"] = int(side.get("face_index"))
             except (TypeError, ValueError):
-                cleaned[index_key] = -1
-            keys = (("centre", "normal") if kind == "face" else
-                    ("centre", "direction", "axis_vector"))
-            for key in keys:
-                value = side.get(key)
-                try:
-                    cleaned[key] = [float(value[0]), float(value[1]),
-                                    float(value[2])]
-                except Exception:
-                    cleaned[key] = [0.0, 0.0, 0.0]
-            if kind == "edge":
-                endpoints = []
-                for value in side.get("endpoints") or ():
-                    try:
-                        endpoints.append([float(value[0]),
-                                          float(value[1]),
-                                          float(value[2])])
-                    except Exception:
-                        pass
-                cleaned["endpoints"] = endpoints[:2]
+                cleaned["face_index"] = -1
+            for key in ("centre", "normal"):
+                cleaned[key] = _clean_vec3(side.get(key))
         return cleaned
     first_clean, second_clean = _side(first), _side(second)
     reference, driven = _reference_driven(
         first_clean, second_clean, anchor)
-    return {
+    cleaned_dim = {
         "name": str(raw.get("name") or "Dimension"),
         "kind": kind,
         "axis": axis,
@@ -509,6 +538,12 @@ def _clean_dimension(raw):
         "reference": reference,
         "driven": driven,
     }
+    raw_axis_vec = raw.get("axis_vector")
+    if axis == "Selected line" or raw_axis_vec is not None:
+        vec = _normalize_vector(raw_axis_vec)
+        if vec is not None:
+            cleaned_dim["axis_vector"] = list(vec)
+    return cleaned_dim
 
 
 def _carrier_dimensions(carrier):
@@ -700,6 +735,8 @@ def apply_dimension(viewport, scene, dimension, target=None):
         return apply_face_dimension(viewport, scene, dimension, target)
     if dimension.get("kind") == "edge":
         return apply_edge_dimension(viewport, scene, dimension, target)
+    if dimension.get("kind") == "edge_group":
+        return apply_edge_group_dimension(viewport, scene, dimension, target)
     return _apply_group_dimension(viewport, scene, dimension, target)
 
 
@@ -710,7 +747,6 @@ def _apply_group_dimension(viewport, scene, dimension, target=None):
     target = parse_target(target)
     if target is None:
         return "The target is not a number; nothing moved.", None, 0.0, ""
-    axis = "XYZ".index(dimension["axis"])
     anchor = _migrate_anchor(dimension.get("anchor"))
     first_desc, second_desc = _dimension_sides(dimension)
     first, warning = resolve_group(
@@ -728,7 +764,9 @@ def _apply_group_dimension(viewport, scene, dimension, target=None):
     if first_box is None or second_box is None:
         return ("A group has no geometry to measure; nothing "
                 "moved."), None, 0.0, ""
-    measured = signed_distance(first_box, second_box, axis, anchor)
+    vector = _dimension_axis_vector(
+        dimension, _centre(first_box), _centre(second_box), (1.0, 0.0, 0.0))
+    measured = _projected(_centre(first_box), _centre(second_box), vector)
     delta_value = target_delta(measured, target)
     if abs(delta_value) <= _EPS:
         return "", measured, 0.0, ""
@@ -736,9 +774,8 @@ def _apply_group_dimension(viewport, scene, dimension, target=None):
     moves = []
     for group, shift_value in ((first, shifts[0]), (second, shifts[1])):
         if abs(shift_value) > _EPS:
-            delta = [0.0, 0.0, 0.0]
-            delta[axis] = shift_value
-            moves.append((group, tuple(delta)))
+            delta = tuple(vector[a] * shift_value for a in range(3))
+            moves.append((group, delta))
     history = getattr(viewport, "history", None) if viewport else None
     route = ""; command_error = ""
     if MoveGroupCommand is not None and history is not None:
@@ -761,7 +798,7 @@ def _apply_group_dimension(viewport, scene, dimension, target=None):
         fb, sb = group_box(first), group_box(second)
         if fb is None or sb is None:
             return measured
-        return signed_distance(fb, sb, axis, anchor)
+        return _projected(_centre(fb), _centre(sb), vector)
     after = current()
     if abs(after - measured) <= _EPS:
         moved = 0
@@ -794,7 +831,8 @@ def measure_dimension(scene, dimension):
         return measure_face_dimension(scene, dimension)
     if dimension.get("kind") == "edge":
         return measure_edge_dimension(scene, dimension)
-    axis = "XYZ".index(dimension["axis"])
+    if dimension.get("kind") == "edge_group":
+        return measure_edge_group_dimension(scene, dimension)
     first_desc, second_desc = _dimension_sides(dimension)
     first, warning = resolve_group(
         scene, first_desc.get("uid"), first_desc["name"])
@@ -807,9 +845,9 @@ def measure_dimension(scene, dimension):
     first_box, second_box = group_box(first), group_box(second)
     if first_box is None or second_box is None:
         return None, "A group has no geometry to measure."
-    return signed_distance(
-        first_box, second_box, axis,
-        _migrate_anchor(dimension.get("anchor"))), ""
+    vector = _dimension_axis_vector(
+        dimension, _centre(first_box), _centre(second_box), (1.0, 0.0, 0.0))
+    return _projected(_centre(first_box), _centre(second_box), vector), ""
 
 
 
@@ -1077,7 +1115,30 @@ def resolve_face(scene, descriptor):
     return best, ""
 
 
-def _axis_vector(axis_name, centre_a, centre_b, normal_a):
+def _normalize_vector(vec):
+    if vec is None:
+        return None
+    try:
+        x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
+    except Exception:
+        return None
+    length = (x * x + y * y + z * z) ** 0.5
+    if length <= _EPS:
+        return None
+    return (x / length, y / length, z / length)
+
+
+def _dimension_axis_vector(dimension, centre_a, centre_b, fallback_dir):
+    return _axis_vector(
+        dimension.get("axis", "Auto"),
+        centre_a,
+        centre_b,
+        fallback_dir,
+        dimension.get("axis_vector"),
+    )
+
+
+def _axis_vector(axis_name, centre_a, centre_b, normal_a, custom_vector=None):
     """Unit vector of the one axis a dimension runs along.
 
     X, Y and Z are that world axis. Auto is canonical: the
@@ -1094,6 +1155,10 @@ def _axis_vector(axis_name, centre_a, centre_b, normal_a):
     centres coincide, Auto falls back to the dominant world
     axis of the edge or face direction, still one axis only.
     """
+    if axis_name == "Selected line":
+        norm = _normalize_vector(custom_vector)
+        if norm is not None:
+            return norm
     if axis_name in ("X", "Y", "Z"):
         vector = [0.0, 0.0, 0.0]
         vector["XYZ".index(axis_name)] = 1.0
@@ -1114,7 +1179,7 @@ def _projected(centre_a, centre_b, axis_vector):
                for a in range(3))
 
 
-def make_face_dimension(scene, viewport, app, axis_name, name="", anchor="Centre"):
+def make_face_dimension(scene, viewport, app, axis_name, name="", anchor="Centre", custom_axis_vector=None):
     """Capture from the selection; (dimension, measured, error)."""
     found = selected_faces(scene, viewport, app)
     if len(found) != 2:
@@ -1130,7 +1195,7 @@ def make_face_dimension(scene, viewport, app, axis_name, name="", anchor="Centre
     if centre_a is None or centre_b is None:
         return None, None, "A selected face has no geometry to measure."
     vector = _axis_vector(axis_name, centre_a, centre_b,
-                          face_normal(face_a))
+                          face_normal(face_a), custom_axis_vector)
     measured = _projected(centre_a, centre_b, vector)
     if face_a is face_b:
         return None, None, (
@@ -1155,6 +1220,8 @@ def make_face_dimension(scene, viewport, app, axis_name, name="", anchor="Centre
         "target": measured, "first": first, "second": second,
         "reference": reference, "driven": driven,
     }
+    if axis_name == "Selected line":
+        dimension["axis_vector"] = list(vector)
     return dimension, measured, ""
 
 
@@ -1173,8 +1240,8 @@ def measure_face_dimension(scene, dimension):
         return None, warning
     centre_a = face_centre(reference[2])
     centre_b = face_centre(driven[2])
-    vector = _axis_vector(dimension["axis"], centre_a, centre_b,
-                          face_normal(reference[2]))
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    face_normal(reference[2]))
     return _projected(centre_a, centre_b, vector), ""
 
 
@@ -1319,8 +1386,8 @@ def apply_face_dimension(viewport, scene, dimension, target=None):
     if centre_a is None or centre_b is None:
         return ("A face has no geometry to measure; nothing "
                 "stretched."), None, 0.0
-    vector = _axis_vector(dimension["axis"], centre_a, centre_b,
-                          face_normal(reference[2]))
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    face_normal(reference[2]))
     measured = _projected(centre_a, centre_b, vector)
     delta_value = target_delta(measured, target)
     if abs(delta_value) <= _EPS:
@@ -1594,7 +1661,7 @@ def resolve_edge(scene, descriptor):
     return best, ""
 
 
-def make_edge_dimension(scene, viewport, app, axis_name, name="", anchor="Centre"):
+def make_edge_dimension(scene, viewport, app, axis_name, name="", anchor="Centre", custom_axis_vector=None):
     """Capture from the selection; (dimension, measured, error)."""
     found = selected_edges(scene, viewport, app)
     if len(found) != 2:
@@ -1609,7 +1676,7 @@ def make_edge_dimension(scene, viewport, app, axis_name, name="", anchor="Centre
     if centre_a is None or centre_b is None:
         return None, None, "A selected edge has no geometry to measure."
     vector = _axis_vector(axis_name, centre_a, centre_b,
-                          edge_direction(edge_a))
+                          edge_direction(edge_a), custom_axis_vector)
     measured = _projected(centre_a, centre_b, vector)
     if edge_a is edge_b:
         return None, None, (
@@ -1633,6 +1700,8 @@ def make_edge_dimension(scene, viewport, app, axis_name, name="", anchor="Centre
         "target": measured, "first": first, "second": second,
         "reference": reference, "driven": driven,
     }
+    if axis_name == "Selected line":
+        dimension["axis_vector"] = list(vector)
     return dimension, measured, ""
 
 
@@ -1651,8 +1720,8 @@ def measure_edge_dimension(scene, dimension):
         return None, warning
     centre_a = edge_centre(reference[2])
     centre_b = edge_centre(driven[2])
-    vector = _axis_vector(dimension["axis"], centre_a, centre_b,
-                          edge_direction(reference[2]))
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    edge_direction(reference[2]))
     return _projected(centre_a, centre_b, vector), ""
 
 
@@ -1690,8 +1759,8 @@ def apply_edge_dimension(viewport, scene, dimension, target=None):
     if centre_a is None or centre_b is None:
         return ("An edge has no geometry to measure; nothing "
                 "stretched."), None, 0.0, ""
-    vector = _axis_vector(dimension["axis"], centre_a, centre_b,
-                          edge_direction(reference[2]))
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    edge_direction(reference[2]))
     measured = _projected(centre_a, centre_b, vector)
     delta_value = target_delta(measured, target)
     if abs(delta_value) <= _EPS:
@@ -1823,6 +1892,363 @@ def apply_edge_dimension(viewport, scene, dimension, target=None):
 
 
 # ---------------------------------------------------------------------------
+# Selected lines: distance between two sets of selected lines (edges).
+# ---------------------------------------------------------------------------
+
+def _edge_group_vertices(owned_edges):
+    """Unique vertex objects across a list of (group, mesh, edge)."""
+    seen = set()
+    vertices = []
+    for _group, _mesh, edge in owned_edges:
+        for vertex in _edge_endpoints(edge):
+            if id(vertex) not in seen:
+                seen.add(id(vertex))
+                vertices.append(vertex)
+    return vertices
+
+
+def _edge_group_centre(owned_edges):
+    """Bounding-box midpoint of all unique vertices in an edge group."""
+    points = [_point_tuple(v) for v in _edge_group_vertices(owned_edges)]
+    points = [p for p in points if p is not None]
+    if not points:
+        return None
+    return tuple(
+        0.5 * (min(p[a] for p in points) + max(p[a] for p in points))
+        for a in range(3)
+    )
+
+
+def _edge_group_direction(owned_edges):
+    """Dominant direction of an edge group (fallback for Auto axis)."""
+    if not owned_edges:
+        return (1.0, 0.0, 0.0)
+    return edge_direction(owned_edges[0][2])
+
+
+def _edge_group_descriptor(owned_edges, axis_vector):
+    edge_descs = [
+        _edge_descriptor(group, mesh, edge, axis_vector)
+        for group, mesh, edge in owned_edges
+    ]
+    owner_names = []
+    for desc in edge_descs:
+        name = desc.get("name") or "Loose geometry"
+        if name not in owner_names:
+            owner_names.append(name)
+    all_loose = all(desc.get("loose") for desc in edge_descs)
+    if len(owner_names) == 1:
+        name = owner_names[0]
+        uid = edge_descs[0].get("uid")
+    else:
+        name = "Mixed edges"
+        uid = None
+    count = len(edge_descs)
+    noun = "edge" if count == 1 else "edges"
+    return {
+        "uid": uid,
+        "name": name,
+        "loose": all_loose,
+        "label": "%s (%d %s)" % (name, count, noun),
+        "count": count,
+        "centre": list(_edge_group_centre(owned_edges) or (0.0, 0.0, 0.0)),
+        "direction": list(_edge_group_direction(owned_edges)),
+        "axis_vector": list(axis_vector),
+        "edges": edge_descs,
+    }
+
+
+def edge_group_label(descriptor):
+    label = descriptor.get("label")
+    if label:
+        return label
+    edges = descriptor.get("edges") or ()
+    count = len(edges)
+    noun = "edge" if count == 1 else "edges"
+    return "%s (%d %s)" % (
+        descriptor.get("name", "Loose geometry"), count, noun)
+
+
+def resolve_edge_group(scene, descriptor):
+    """Re-find a saved group of edges; ([(group, mesh, edge), ...], warning)."""
+    edge_descs = descriptor.get("edges") or ()
+    if not edge_descs:
+        return None, ("Selected lines %s has no saved edges."
+                      % descriptor.get("name", "Edges"))
+    resolved = []
+    seen = set()
+    missing = 0
+    last_warning = ""
+    for edge_desc in edge_descs:
+        owned, warning = resolve_edge(scene, edge_desc)
+        if owned is None:
+            missing += 1
+            if warning:
+                last_warning = warning
+            continue
+        if id(owned[2]) not in seen:
+            seen.add(id(owned[2]))
+            resolved.append(owned)
+    if not resolved:
+        return None, (last_warning or
+                      "No edges from %s were found in this file."
+                      % edge_group_label(descriptor))
+    warning = ""
+    if missing:
+        warning = ("%d of %d edges in %s were not found; using the "
+                   "remaining %d."
+                   % (missing, len(edge_descs),
+                      edge_group_label(descriptor), len(resolved)))
+    return resolved, warning
+
+
+def make_edge_group_dimension(scene, first_owned, second_owned,
+                              axis_name, name="", anchor="Centre",
+                              custom_axis_vector=None):
+    """Capture a dimension from a first group of edges to a second."""
+    if not first_owned:
+        return None, None, (
+            "The first selected lines set is empty. Select one or more "
+            "edges first.")
+    if not second_owned:
+        return None, None, (
+            "The second selected lines set is empty. Select one or more "
+            "edges for the second group.")
+    first_edge_ids = {id(edge) for _g, _m, edge in first_owned}
+    second_edge_ids = {id(edge) for _g, _m, edge in second_owned}
+    if first_edge_ids & second_edge_ids:
+        return None, None, (
+            "The first and second selected lines share at least one "
+            "edge; nothing captured. Select two separate groups "
+            "of edges.")
+    first_vertex_ids = {id(v) for v in _edge_group_vertices(first_owned)}
+    second_vertex_ids = {id(v) for v in _edge_group_vertices(second_owned)}
+    if first_vertex_ids & second_vertex_ids:
+        return None, None, (
+            "The two selected lines share vertices, so moving one "
+            "would deform the other; nothing captured. Select two "
+            "groups of lines that do not touch.")
+    centre_a = _edge_group_centre(first_owned)
+    centre_b = _edge_group_centre(second_owned)
+    if centre_a is None or centre_b is None:
+        return None, None, (
+            "The selected lines have no geometry to measure.")
+    vector = _axis_vector(axis_name, centre_a, centre_b,
+                          _edge_group_direction(first_owned),
+                          custom_axis_vector)
+    measured = _projected(centre_a, centre_b, vector)
+    anchor = _migrate_anchor(anchor)
+    first = _edge_group_descriptor(first_owned, vector)
+    second = _edge_group_descriptor(second_owned, vector)
+    reference, driven = _reference_driven(first, second, anchor)
+    dimension = {
+        "name": name or "%s to %s" % (
+            edge_group_label(first), edge_group_label(second)),
+        "kind": "edge_group",
+        "axis": axis_name,
+        "anchor": anchor,
+        "target": measured,
+        "first": first,
+        "second": second,
+        "reference": reference,
+        "driven": driven,
+    }
+    if axis_name == "Selected line":
+        dimension["axis_vector"] = list(vector)
+    return dimension, measured, ""
+
+
+def measure_edge_group_dimension(scene, dimension):
+    first_desc, second_desc = _dimension_sides(dimension)
+    first_owned, warning_a = resolve_edge_group(scene, first_desc)
+    if not first_owned:
+        return None, warning_a
+    second_owned, warning_b = resolve_edge_group(scene, second_desc)
+    if not second_owned:
+        return None, warning_b
+    centre_a = _edge_group_centre(first_owned)
+    centre_b = _edge_group_centre(second_owned)
+    if centre_a is None or centre_b is None:
+        return None, "The selected lines have no geometry to measure."
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    _edge_group_direction(first_owned))
+    return _projected(centre_a, centre_b, vector), (warning_a or warning_b)
+
+
+def apply_edge_group_dimension(viewport, scene, dimension, target=None):
+    """Stretch: move the vertices of the driven selected lines along the axis."""
+    if target is None:
+        target = dimension["target"]
+    target = parse_target(target)
+    if target is None:
+        return ("The target is not a number; nothing stretched.",
+                None, 0.0, "")
+    if scene is None:
+        return "No scene is available; nothing stretched.", None, 0.0, ""
+    anchor = _migrate_anchor(dimension.get("anchor"))
+    first_desc, second_desc = _dimension_sides(dimension)
+    first_owned, warning = resolve_edge_group(scene, first_desc)
+    if not first_owned:
+        return warning, None, 0.0, ""
+    second_owned, warning = resolve_edge_group(scene, second_desc)
+    if not second_owned:
+        return warning, None, 0.0, ""
+    if ({id(e) for _g, _m, e in first_owned}
+            & {id(e) for _g, _m, e in second_owned}):
+        return ("First and second selected lines share edges; "
+                "nothing stretched."), None, 0.0, ""
+    centre_a = _edge_group_centre(first_owned)
+    centre_b = _edge_group_centre(second_owned)
+    if centre_a is None or centre_b is None:
+        return ("The selected lines have no geometry to measure; nothing "
+                "stretched."), None, 0.0, ""
+    vector = _dimension_axis_vector(dimension, centre_a, centre_b,
+                                    _edge_group_direction(first_owned))
+    measured = _projected(centre_a, centre_b, vector)
+    delta_value = target_delta(measured, target)
+    if abs(delta_value) <= _EPS:
+        return "", measured, 0.0, ""
+
+    def _collect_vertices_with_mesh(owned_edges):
+        seen = set()
+        out = []
+        for _group, mesh, edge in owned_edges:
+            for vertex in _edge_endpoints(edge):
+                if id(vertex) not in seen:
+                    seen.add(id(vertex))
+                    out.append((vertex, mesh))
+        return out, seen
+
+    first_items, seen_first = _collect_vertices_with_mesh(first_owned)
+    second_items, seen_second = _collect_vertices_with_mesh(second_owned)
+    if not first_items or not second_items:
+        return ("The selected lines expose no vertices to move; "
+                "nothing stretched."), measured, 0.0, ""
+    if seen_first & seen_second:
+        return ("First and second selected lines share vertices; "
+                "nothing stretched."), measured, 0.0, ""
+    history = _history_for(viewport, scene)
+    shifts = _anchor_shifts(anchor, delta_value)
+    moves = []
+    for items, shift_value in (
+            (first_items, shifts[0]),
+            (second_items, shifts[1])):
+        if abs(shift_value) <= _EPS:
+            continue
+        shift = tuple(vector[a] * shift_value for a in range(3))
+        for vertex, move_mesh in items:
+            point = _point_tuple(vertex)
+            if point is not None:
+                moves.append((vertex,
+                              tuple(point[a] + shift[a]
+                                    for a in range(3)),
+                              shift, move_mesh))
+    if not moves:
+        return ("The selected lines vertices expose no positions; "
+                "nothing stretched."), measured, 0.0, ""
+    failures = []
+    meshes = []
+    for _vertex, _point, _shift, move_mesh in moves:
+        if all(move_mesh is not kept for kept in meshes):
+            meshes.append(move_mesh)
+    loose = any(g is None for g, _m, _e in (first_owned + second_owned))
+
+    def mutate(*_args, moves=moves):
+        for vertex, point, _shift, move_mesh in moves:
+            if not _set_vertex(vertex, point, move_mesh):
+                failures.append(vertex)
+
+    def run(command):
+        if not _execute_history(history, command):
+            return "The history exposes no execute route."
+        if getattr(history, "last_error", None):
+            return "See the IngeTrazo error log."
+        return ""
+
+    route = ""; command_error = ""; after = measured
+    if MoveVerticesCommand is not None and history is not None:
+        try:
+            command = _build_move_vertices_command(moves)
+        except Exception as exc:
+            command = None
+            command_error = ("MoveVerticesCommand build failed: %s"
+                             % exc)
+        if command is None:
+            command_error = command_error or (
+                "MoveVerticesCommand unavailable")
+        else:
+            try:
+                error = run(command)
+                if error: command_error = error
+            except Exception as exc: command_error = str(exc)
+            after, _warning = measure_edge_group_dimension(scene, dimension)
+            if after is not None and abs(after - measured) > _EPS:
+                route = "MoveVerticesCommand, one undo step"
+            elif not command_error:
+                command_error = ("MoveVerticesCommand ran without "
+                                 "moving the vertices")
+    if not route and SnapshotMutation is not None and history is not None:
+        def _build_snapshot(mesh_obj):
+            def _mutate_mesh(*_args, target_mesh=mesh_obj):
+                for vertex, point, _shift, move_mesh in moves:
+                    if move_mesh is target_mesh:
+                        if not _set_vertex(vertex, point, move_mesh):
+                            failures.append(vertex)
+            for build in (
+                lambda: SnapshotMutation(_mutate_mesh, mesh=mesh_obj),
+                lambda: SnapshotMutation(mesh_obj, _mutate_mesh),
+                lambda: SnapshotMutation(_mutate_mesh),
+            ):
+                try:
+                    return build()
+                except TypeError:
+                    continue
+            return None
+        commands = [c for c in (_build_snapshot(m) for m in meshes) if c is not None]
+        if len(commands) == len(meshes) and commands:
+            command = (CompoundCommand(commands)
+                       if len(commands) > 1 and CompoundCommand is not None
+                       else commands[0])
+            try:
+                error = run(command)
+                if error: command_error = error
+                else: route = "SnapshotMutation, one undo step"
+            except Exception as exc: command_error = str(exc)
+        else:
+            command_error = "SnapshotMutation refused the stretch"
+        after, _warning = measure_edge_group_dimension(scene, dimension)
+        if loose and SnapshotImport is not None and (after is None or abs(after - measured) <= _EPS):
+            failures.clear()
+            try: error = run(SnapshotImport(lambda *_args: mutate()))
+            except Exception as exc: error = str(exc)
+            if not error:
+                route = "SnapshotImport, one undo step"
+                after, _warning = measure_edge_group_dimension(scene, dimension)
+            elif not command_error: command_error = error
+    elif not route and not command_error:
+        command_error = "MoveVerticesCommand, SnapshotMutation or history unavailable"
+    if after is None or abs(after - measured) <= _EPS:
+        failures.clear(); mutate()
+        after, _warning = measure_edge_group_dimension(scene, dimension)
+        if after is not None and abs(after - measured) > _EPS:
+            route = "direct vertex mutation fallback (%s; undo may not include this move)" % command_error
+    if after is None or abs(after - measured) <= _EPS:
+        detail = (" %d of %d vertices refused the new position."
+                  % (len(failures), len(moves))) if failures else ""
+        return ("Apply ran, but neither the native command (%s) "
+                "nor direct vertex mutation moved the driven line "
+                "group (%s).%s" % (command_error,
+                edge_group_label(second_desc), detail)), measured, 0.0, ""
+    for key, owned_edges in (("first", first_owned), ("second", second_owned)):
+        dimension[key] = _edge_group_descriptor(owned_edges, vector)
+    dimension["anchor"] = anchor
+    (dimension["reference"],
+     dimension["driven"]) = _reference_driven(
+        dimension["first"], dimension["second"], anchor)
+    return "", measured, delta_value, route
+
+
+# ---------------------------------------------------------------------------
 # Panel and tool registration.
 # ---------------------------------------------------------------------------
 
@@ -1865,7 +2291,7 @@ def _build_panel(app):
     root.setSpacing(6)
 
     status = QLabel(
-        "Resize ready. Select two edges, two faces or two groups, then click Capture dimension.")
+        "Resize ready. Select two sets of lines, two edges, two faces or two groups, then click Capture 1st selected lines.")
     status.setWordWrap(True)
     status.setMinimumHeight(30)
     status.setStyleSheet("font-weight: bold;")
@@ -1886,11 +2312,36 @@ def _build_panel(app):
     axis_combo = QComboBox()
     axis_combo.addItems(list(AXES))
     form.addRow("Axis", axis_combo)
+    axis_line_row = QWidget()
+    axis_line_layout = QHBoxLayout(axis_line_row)
+    axis_line_layout.setContentsMargins(0, 0, 0, 0)
+    axis_line_label = QLabel("Axis line: not set")
+    axis_line_label.setWordWrap(True)
+    capture_axis_line_button = QPushButton("Capture axis line")
+    capture_axis_line_button.setObjectName("captureAxisLineButton")
+    clear_axis_line_button = QPushButton("Clear")
+    clear_axis_line_button.setObjectName("clearAxisLineButton")
+    axis_line_layout.addWidget(axis_line_label, 1)
+    axis_line_layout.addWidget(capture_axis_line_button)
+    axis_line_layout.addWidget(clear_axis_line_button)
+    axis_line_row.setVisible(False)
+    form.addRow("", axis_line_row)
     anchor_combo = QComboBox()
     anchor_combo.addItems(list(ANCHORS))
     anchor_combo.setCurrentText("First selection")
     form.addRow("Anchor", anchor_combo)
     capture_layout.addLayout(form)
+    edge_group_row = QWidget()
+    edge_group_layout = QHBoxLayout(edge_group_row)
+    edge_group_layout.setContentsMargins(0, 0, 0, 0)
+    staged_first_label = QLabel("1st selected lines: not set")
+    staged_first_label.setWordWrap(True)
+    clear_first_button = QPushButton("Clear 1st")
+    clear_first_button.setObjectName("clearFirstLineGroupButton")
+    edge_group_layout.addWidget(staged_first_label, 1)
+    edge_group_layout.addWidget(clear_first_button)
+    edge_group_row.setVisible(False)
+    capture_layout.addWidget(edge_group_row)
     capture_button = QPushButton("Capture dimension")
     capture_button.setMinimumHeight(34)
     capture_button.setStyleSheet(
@@ -1936,8 +2387,8 @@ def _build_panel(app):
     root.addWidget(target_box)
 
     note = QLabel(
-        "The reference stays; the driven edge, face or group "
-        "moves. In Edge stretch and Face stretch, rewriting "
+        "The reference stays; the driven selected lines, edge, face or group "
+        "moves. In Selected lines, Edge stretch and Face stretch, rewriting "
         "Target stretches the solid. Distances are signed: a "
         "negative target crosses to the other side. Dimensions "
         "are saved in this file; save the file to keep them. "
@@ -1947,7 +2398,90 @@ def _build_panel(app):
     root.addStretch(1)
 
     state = {"dimensions": [], "scene_id": None,
-             "last_index": None, "target_dirty": False}
+             "last_index": None, "target_dirty": False,
+             "staged_first_edges": None,
+             "staged_first_scene_id": None,
+             "custom_axis_vector": None,
+             "custom_axis_label": ""}
+
+    def _update_edge_group_ui():
+        is_eg = mode_combo.currentText() == "Selected lines"
+        edge_group_row.setVisible(is_eg)
+        staged = state["staged_first_edges"]
+        if not staged:
+            staged_first_label.setText("1st selected lines: not set")
+            clear_first_button.setEnabled(False)
+            capture_button.setText(
+                "Capture 1st selected lines" if is_eg else "Capture dimension")
+        else:
+            count = len(staged)
+            noun = "edge" if count == 1 else "edges"
+            staged_first_label.setText(
+                "1st selected lines: %d %s staged" % (count, noun))
+            clear_first_button.setEnabled(True)
+            capture_button.setText(
+                "Capture 2nd selected lines" if is_eg else "Capture dimension")
+
+    def clear_first_line_group(_checked=False):
+        state["staged_first_edges"] = None
+        state["staged_first_scene_id"] = None
+        _update_edge_group_ui()
+        set_status("Cleared 1st selected lines. Select the first lines and click Capture 1st selected lines.")
+
+    clear_first_button.clicked.connect(clear_first_line_group)
+    def _update_axis_line_ui():
+        is_line = axis_combo.currentText() == "Selected line"
+        axis_line_row.setVisible(is_line)
+        vec = state["custom_axis_vector"]
+        if vec is None:
+            axis_line_label.setText("Axis line: not set")
+            clear_axis_line_button.setEnabled(False)
+        else:
+            axis_line_label.setText(
+                "Axis: (%.3f, %.3f, %.3f)" % (vec[0], vec[1], vec[2]))
+            clear_axis_line_button.setEnabled(True)
+
+    def capture_axis_line(_checked=False):
+        try:
+            current_scene = ensure_current()
+            viewport = active_viewport()
+            if current_scene is None or viewport is None:
+                set_status("No viewport available; axis line not captured.", warn=True)
+                return
+            edges = selected_edges(current_scene, viewport, app)
+            if len(edges) != 1:
+                set_status(
+                    "Capture axis line needs exactly 1 selected line; found %d and %s."
+                    % (len(edges), selection_summary(current_scene, viewport, app)),
+                    warn=True)
+                return
+            group, mesh, edge = edges[0]
+            direction = _normalize_vector(edge_direction(edge))
+            if direction is None:
+                set_status("The selected line has zero length; choose another line.", warn=True)
+                return
+            state["custom_axis_vector"] = direction
+            label = edge_label(_edge_descriptor(group, mesh, edge, direction))
+            state["custom_axis_label"] = label
+            _update_axis_line_ui()
+            set_status(
+                "Captured axis direction (%.3f, %.3f, %.3f) from %s."
+                % (direction[0], direction[1], direction[2], label))
+        except Exception as error:
+            set_status("Capture axis line failed: %s" % (error,), warn=True)
+
+    def clear_axis_line(_checked=False):
+        state["custom_axis_vector"] = None
+        state["custom_axis_label"] = ""
+        _update_axis_line_ui()
+        set_status("Cleared axis line. Select 1 line in the viewport and click Capture axis line.")
+
+    capture_axis_line_button.clicked.connect(capture_axis_line)
+    clear_axis_line_button.clicked.connect(clear_axis_line)
+    axis_combo.currentTextChanged.connect(lambda _text: _update_axis_line_ui())
+    mode_combo.currentTextChanged.connect(lambda _text: _update_edge_group_ui())
+    _update_edge_group_ui()
+    _update_axis_line_ui()
 
     def set_status(message, warn=False):
         """Every result lands here; nothing fails silently."""
@@ -1999,21 +2533,22 @@ def _build_panel(app):
         return current
 
     def list_label(dimension, measured=None):
-        kind = ("%s " % dimension.get("kind")
-                if dimension.get("kind") in ("edge", "face") else "")
+        kind_val = dimension.get("kind")
+        kind = ("selected lines " if kind_val == "edge_group"
+                else ("%s " % kind_val if kind_val in ("edge", "face") else ""))
+        def _side_text(desc):
+            if kind_val == "edge":
+                return edge_label(desc)
+            if kind_val == "edge_group":
+                return edge_group_label(desc)
+            if kind_val == "face":
+                return face_label(desc)
+            return desc["name"]
         text = "%s: %s%s %s, %s -> %s, target %.3f" % (
             dimension["name"], kind, dimension["axis"],
             dimension["anchor"],
-            edge_label(dimension["reference"])
-            if dimension.get("kind") == "edge"
-            else face_label(dimension["reference"])
-            if dimension.get("kind") == "face"
-            else dimension["reference"]["name"],
-            edge_label(dimension["driven"])
-            if dimension.get("kind") == "edge"
-            else face_label(dimension["driven"])
-            if dimension.get("kind") == "face"
-            else dimension["driven"]["name"],
+            _side_text(dimension["reference"]),
+            _side_text(dimension["driven"]),
             dimension["target"])
         if measured is not None:
             text += ", measured %.3f" % measured
@@ -2081,6 +2616,7 @@ def _build_panel(app):
             "Rewrite Target, then Apply target."
             % (dimension["name"],
                "edge stretch" if dimension.get("kind") == "edge"
+               else "selected lines" if dimension.get("kind") == "edge_group"
                else "face stretch" if dimension.get("kind") == "face"
                else "group distance",
                dimension["axis"], dimension["anchor"]))
@@ -2103,16 +2639,97 @@ def _build_panel(app):
                 set_status("No viewport available; nothing "
                            "captured.", warn=True)
                 return
+            if mode_combo.currentText() == "Selected lines":
+                if (state["staged_first_edges"] is not None
+                        and state["staged_first_scene_id"] != id(current_scene)):
+                    state["staged_first_edges"] = None
+                    state["staged_first_scene_id"] = None
+                selected = selected_edges(current_scene, viewport, app)
+                if state["staged_first_edges"] is None:
+                    if not selected:
+                        set_status(
+                            "Selected lines needs at least 1 selected edge "
+                            "for the first selected lines; found 0 and %s."
+                            % selection_summary(current_scene, viewport, app),
+                            warn=True)
+                        return
+                    state["staged_first_edges"] = list(selected)
+                    state["staged_first_scene_id"] = id(current_scene)
+                    _update_edge_group_ui()
+                    count = len(selected)
+                    noun = "edge" if count == 1 else "edges"
+                    set_status(
+                        "Staged 1st selected lines (%d %s). Now select the 2nd "
+                        "lines and click Capture 2nd selected lines."
+                        % (count, noun))
+                    return
+                if not selected:
+                    set_status(
+                        "Select at least 1 edge for the second selected lines "
+                        "(found 0 and %s), or click Clear 1st to restart."
+                        % selection_summary(current_scene, viewport, app),
+                        warn=True)
+                    return
+                axis_name = axis_combo.currentText()
+                custom_vec = state["custom_axis_vector"]
+                if axis_name == "Selected line" and custom_vec is None:
+                    set_status(
+                        "Axis is set to Selected line, but no line direction is "
+                        "captured yet. Select 1 line and click Capture axis line, "
+                        "or change Axis.", warn=True)
+                    return
+                dimension, measured, error = make_edge_group_dimension(
+                    current_scene,
+                    state["staged_first_edges"],
+                    selected,
+                    axis_name,
+                    name_edit.text().strip(),
+                    anchor_combo.currentText(),
+                    custom_vec)
+                if error:
+                    set_status(error, warn=True)
+                    return
+                state["staged_first_edges"] = None
+                state["staged_first_scene_id"] = None
+                _update_edge_group_ui()
+                state["dimensions"].append(dimension)
+                saved = save_dimensions(current_scene,
+                                        state["dimensions"])
+                index = len(state["dimensions"]) - 1
+                state["last_index"] = index
+                reload_list(select_index=index)
+                show_dimension(index)
+                set_status(
+                    "Captured %s: selected lines %s, anchor %s, %s "
+                    "(first selected lines) -> %s (second selected lines), "
+                    "measured %.3f. Rewrite Target, then Apply target "
+                    "to stretch.%s"
+                    % (dimension["name"],
+                       dimension["axis"], dimension["anchor"],
+                       edge_group_label(dimension["first"]),
+                       edge_group_label(dimension["second"]), measured,
+                       "" if saved else
+                       " Saving in this file is unavailable."))
+                return
             if mode_combo.currentText() in ("Edge stretch",
                                             "Face stretch"):
                 maker = (make_edge_dimension
                          if mode_combo.currentText() == "Edge stretch"
                          else make_face_dimension)
+                axis_name = axis_combo.currentText()
+                custom_vec = state["custom_axis_vector"]
+                if axis_name == "Selected line" and custom_vec is None:
+                    set_status(
+                        "Axis is set to Selected line, but no line direction is "
+                        "captured yet. Select 1 line and click Capture axis line, "
+                        "or change Axis.", warn=True)
+                    return
                 dimension, measured, error = maker(
                     current_scene, viewport, app,
-                    axis_combo.currentText(),
+                    axis_name,
                     name_edit.text().strip(),
-                    anchor_combo.currentText())
+                    anchor_combo.currentText(),
+                    custom_vec)
                 if error:
                     set_status(error, warn=True)
                     return
@@ -2150,9 +2767,24 @@ def _build_panel(app):
                 set_status("A selected group has no geometry to "
                            "measure; nothing captured.", warn=True)
                 return
-            axis = choose_axis(box_a, box_b, axis_combo.currentText())
+            axis_name = axis_combo.currentText()
             anchor = anchor_combo.currentText()
-            _unused, measured = measure(box_a, box_b, axis, anchor)
+            if axis_name == "Selected line":
+                custom_vec = _normalize_vector(state["custom_axis_vector"])
+                if custom_vec is None:
+                    set_status(
+                        "Axis is set to Selected line, but no line direction is "
+                        "captured yet. Select 1 line and click Capture axis line, "
+                        "or change Axis.", warn=True)
+                    return
+                dim_axis = "Selected line"
+                vector = custom_vec
+                measured = _projected(_centre(box_a), _centre(box_b), vector)
+            else:
+                axis = choose_axis(box_a, box_b, axis_name)
+                dim_axis = "XYZ"[axis]
+                vector = None
+                _unused, measured = measure(box_a, box_b, axis, anchor)
             first_uid, first_name = group_identity(groups[0])
             second_uid, second_name = group_identity(groups[1])
             first = {"uid": first_uid, "name": first_name}
@@ -2164,7 +2796,7 @@ def _build_panel(app):
             dimension = {
                 "name": name,
                 "kind": "group",
-                "axis": "XYZ"[axis],
+                "axis": dim_axis,
                 "anchor": anchor,
                 "target": measured,
                 "first": first,
@@ -2172,6 +2804,8 @@ def _build_panel(app):
                 "reference": reference,
                 "driven": driven,
             }
+            if vector is not None:
+                dimension["axis_vector"] = list(vector)
             state["dimensions"].append(dimension)
             saved = save_dimensions(current_scene, state["dimensions"])
             index = len(state["dimensions"]) - 1
@@ -2182,7 +2816,7 @@ def _build_panel(app):
                 "Captured %s: %s, anchor %s, %s (first "
                 "selection) -> %s (second selection), measured "
                 "%.3f. Edit Target, then Apply target.%s"
-                % (name, "XYZ"[axis], anchor, first_name, second_name,
+                % (name, dim_axis, anchor, first_name, second_name,
                    measured,
                    "" if saved else
                    " Saving in this file is unavailable."))
@@ -2208,6 +2842,8 @@ def _build_panel(app):
                     "Apply target. Nothing moved."
                     % ("edges" if mode_combo.currentText()
                        == "Edge stretch"
+                       else "selected lines" if mode_combo.currentText()
+                       == "Selected lines"
                        else "faces" if mode_combo.currentText()
                        == "Face stretch" else "groups"),
                     warn=True)
@@ -2236,7 +2872,7 @@ def _build_panel(app):
             state["last_index"] = index
             save_dimensions(current_scene, state["dimensions"])
             loose_face = (
-                dimension.get("kind") in ("edge", "face")
+                dimension.get("kind") in ("edge", "edge_group", "face")
                 and (dimension.get("first", {}).get("loose")
                      or dimension.get("second", {}).get("loose")))
             _schedule_refresh(
@@ -2251,6 +2887,8 @@ def _build_panel(app):
                 "%.3f" % measured_after
                 if measured_after is not None else "-")
             _label = (edge_label if dimension.get("kind") == "edge"
+                      else edge_group_label
+                      if dimension.get("kind") == "edge_group"
                       else face_label
                       if dimension.get("kind") == "face"
                       else lambda d: d["name"])
@@ -2349,7 +2987,14 @@ def _build_panel(app):
     panel.mode_combo = mode_combo
     panel.name_edit = name_edit
     panel.axis_combo = axis_combo
+    panel.axis_line_row = axis_line_row
+    panel.axis_line_label = axis_line_label
+    panel.capture_axis_line_button = capture_axis_line_button
+    panel.clear_axis_line_button = clear_axis_line_button
     panel.anchor_combo = anchor_combo
+    panel.edge_group_row = edge_group_row
+    panel.staged_first_label = staged_first_label
+    panel.clear_first_button = clear_first_button
     panel.measured_label = measured_label
     panel.target_edit = target_edit
     panel.target_spin = target_edit
