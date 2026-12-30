@@ -700,6 +700,35 @@ def _refresh_scene(viewport, scene=None, panel=None, light=False,
     return unique
 
 
+def _clear_viewport_selection(scene, viewport=None, app=None):
+    """Best-effort clear of host selection after a resize move."""
+    cleared = False
+    for obj in (viewport, scene, app):
+        if obj is None:
+            continue
+        for method_name in ("clear_selection", "deselect_all"):
+            method = getattr(obj, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                    cleared = True
+                except Exception:
+                    pass
+        for attr in ("selection", "selected", "selection_order",
+                     "ordered_selection", "selected_objects",
+                     "selected_entities", "selected_groups",
+                     "selected_faces"):
+            container = getattr(obj, attr, None)
+            clear = getattr(container, "clear", None)
+            if callable(clear):
+                try:
+                    clear()
+                    cleared = True
+                except Exception:
+                    pass
+    return cleared
+
+
 def _schedule_refresh(viewport, scene=None, panel=None,
                       loose=False):
     done = _refresh_scene(viewport, scene, panel, loose=loose)
@@ -2402,7 +2431,8 @@ def _build_panel(app):
              "staged_first_edges": None,
              "staged_first_scene_id": None,
              "custom_axis_vector": None,
-             "custom_axis_label": ""}
+             "custom_axis_label": "",
+             "applying": False}
 
     def _update_edge_group_ui():
         is_eg = mode_combo.currentText() == "Selected lines"
@@ -2487,9 +2517,9 @@ def _build_panel(app):
         """Every result lands here; nothing fails silently."""
         status.setText(message)
         try:
-            status.setVisible(True); status.repaint(); panel.repaint()
-            from PySide6.QtWidgets import QApplication
-            QApplication.processEvents()
+            status.setVisible(True)
+            status.update()
+            panel.update()
         except Exception:
             pass
         viewport = active_viewport()
@@ -2574,13 +2604,16 @@ def _build_panel(app):
             if state["dimensions"]:
                 if select_index is None or select_index < 0:
                     select_index = state["last_index"]
-                if select_index is None or select_index < 0:
-                    select_index = 0
-                select_index = max(
-                    0, min(select_index,
-                           len(state["dimensions"]) - 1))
-                dimension_list.setCurrentRow(select_index)
-                state["last_index"] = select_index
+                if select_index is not None and select_index >= 0:
+                    select_index = max(
+                        0, min(select_index,
+                               len(state["dimensions"]) - 1))
+                    dimension_list.setCurrentRow(select_index)
+                    state["last_index"] = select_index
+                else:
+                    dimension_list.clearSelection()
+                    dimension_list.setCurrentRow(-1)
+                    state["last_index"] = None
             else:
                 state["last_index"] = None
         finally:
@@ -2825,6 +2858,9 @@ def _build_panel(app):
                        % (error,), warn=True)
 
     def apply_target(_checked=False):
+        if state["applying"]:
+            return
+        state["applying"] = True
         set_status("Apply target clicked; applying %s..." % (target_edit.text() or "empty target"))
         try:
             target = parse_target(target_edit.text())
@@ -2862,15 +2898,42 @@ def _build_panel(app):
             # its own name, axis and anchor -- with the target
             # exactly as typed in the Rewrite target section.
             # The capture fields play no part here.
+            # Pre-execution guard: block immediately if the requested
+            # target equals the current measured distance, before calling
+            # apply_dimension, touching history, or refreshing the viewport.
+            current_measured, _measure_warning = measure_dimension(
+                current_scene, dimension)
+            if (current_measured is not None
+                    and abs(target_delta(current_measured, target)) <= 1e-6):
+                measured_label.setText("%.3f" % current_measured)
+                set_status(
+                    "Error: target %.3f is identical to the current "
+                    "distance (%.3f) for %s. Execution blocked; enter "
+                    "a different value."
+                    % (target, current_measured, dimension["name"]),
+                    warn=True)
+                return
             dimension["target"] = target
             error, measured, delta, route = apply_dimension(
                 viewport, current_scene, dimension, target)
             if error:
                 set_status(error, warn=True)
                 return
+            if abs(delta) <= _EPS:
+                measured_label.setText(
+                    "%.3f" % measured if measured is not None else "-")
+                set_status(
+                    "Error: target %.3f is identical to the current "
+                    "distance (%.3f) for %s. Execution blocked; enter "
+                    "a different value."
+                    % (target,
+                       measured if measured is not None else target,
+                       dimension["name"]),
+                    warn=True)
+                return
             state["dimensions"][index] = dimension
-            state["last_index"] = index
             save_dimensions(current_scene, state["dimensions"])
+            _clear_viewport_selection(current_scene, viewport, app)
             loose_face = (
                 dimension.get("kind") in ("edge", "edge_group", "face")
                 and (dimension.get("first", {}).get("loose")
@@ -2878,14 +2941,25 @@ def _build_panel(app):
             _schedule_refresh(
                 viewport, current_scene, panel, loose=loose_face)
             # The typed target stays exactly as typed; Apply
-            # never reformats or replaces it.
-            reload_list(select_index=index)
-            show_dimension(index)
+            # never reformats or replaces it. Deselect both the
+            # viewport and the list row after moving so a
+            # redundant click on Apply target won't re-run it.
             measured_after, _warning = measure_dimension(
                 current_scene, dimension)
             measured_label.setText(
                 "%.3f" % measured_after
                 if measured_after is not None else "-")
+            state["last_index"] = None
+            reload_list(select_index=None)
+            dimension_list.blockSignals(True)
+            try:
+                dimension_list.clearSelection()
+                dimension_list.setCurrentRow(-1)
+            finally:
+                dimension_list.blockSignals(False)
+            state["last_index"] = None
+            selected_label.setText(
+                "Done. Select a dimension in the list to apply again.")
             _label = (edge_label if dimension.get("kind") == "edge"
                       else edge_group_label
                       if dimension.get("kind") == "edge_group"
@@ -2919,6 +2993,8 @@ def _build_panel(app):
         except Exception as error:
             set_status("Apply target failed; nothing moved: %s"
                        % (error,), warn=True)
+        finally:
+            state["applying"] = False
 
     def update_measured(_checked=False):
         set_status("Update measured clicked; reading geometry...")
@@ -2970,6 +3046,29 @@ def _build_panel(app):
     apply_button.clicked.connect(apply_target)
     update_button.clicked.connect(update_measured)
     delete_button.clicked.connect(delete_dimension)
+    def on_anchor_activated(_idx=0):
+        new_anchor = anchor_combo.currentText()
+        if new_anchor not in ANCHORS:
+            return
+        index = current_index()
+        if index is None:
+            set_status("Anchor set to %s for the next capture." % new_anchor)
+            return
+        current_scene = scene()
+        dimension = state["dimensions"][index]
+        first_desc, second_desc = _dimension_sides(dimension)
+        dimension["anchor"] = new_anchor
+        dimension["reference"], dimension["driven"] = _reference_driven(
+            first_desc, second_desc, new_anchor)
+        if current_scene is not None:
+            save_dimensions(current_scene, state["dimensions"])
+        reload_list(select_index=index)
+        show_dimension(index)
+        set_status(
+            "Anchor set to %s for %s. Click Apply target to move."
+            % (new_anchor, dimension["name"]))
+
+    anchor_combo.activated.connect(on_anchor_activated)
     dimension_list.currentRowChanged.connect(on_list_changed)
 
     def refresh(*_args):
